@@ -1,0 +1,5 @@
+dist/
+cmd/desklink/static/index.html
+web/node_modules/
+web/dist/
+.DS_Store
