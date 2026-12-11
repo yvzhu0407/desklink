@@ -2,6 +2,7 @@ package kvm
 
 import (
 	"bufio"
+	"desklink/internal/handoff"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -20,9 +21,17 @@ const (
 	OpKey         uint8 = 6
 	OpClipboard   uint8 = 7
 	OpPing        uint8 = 8
-	OpPong        uint8 = 9
-	OpScreenInfo  uint8 = 10
+	OpPong           uint8 = 9
+	OpScreenInfo     uint8 = 10
+	OpClipboardFiles uint8 = 11
+	OpHandoff        uint8 = 12
 )
+
+type ClipFileRef struct {
+	Token string `json:"token"`
+	Name  string `json:"name"`
+	Size  int64  `json:"size"`
+}
 
 const (
 	MouseBtnLeft    uint8 = 1
@@ -228,4 +237,34 @@ func (fw *FrameWriter) SendScreenInfo(w, h int32) error {
 		return err
 	}
 	return fw.bw.Flush()
+}
+
+func (fw *FrameWriter) sendJSONPacket(op uint8, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil || len(raw) == 0 || len(raw) > 1024*1024 {
+		return err
+	}
+	fw.mu.Lock()
+	defer fw.mu.Unlock()
+	var hdr [5]byte
+	hdr[0] = op
+	binary.BigEndian.PutUint32(hdr[1:5], uint32(len(raw)))
+	if _, err := fw.bw.Write(hdr[:]); err != nil {
+		return err
+	}
+	if _, err := fw.bw.Write(raw); err != nil {
+		return err
+	}
+	return fw.bw.Flush()
+}
+
+func (fw *FrameWriter) SendClipboardFiles(refs []ClipFileRef) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	return fw.sendJSONPacket(OpClipboardFiles, refs)
+}
+
+func (fw *FrameWriter) SendHandoff(p handoff.Payload) error {
+	return fw.sendJSONPacket(OpHandoff, p)
 }

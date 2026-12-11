@@ -44,11 +44,14 @@ func NewApp() *App {
 		store:    config.NewStore(),
 		watchers: make(map[chan []byte]struct{}),
 	}
-	a.kvmSvc = kvm.NewService(a.store, func() {
-		a.broadcastUI()
-	})
 	a.brSvc = bridge.NewService(a.store.DownloadsDir(), func() {
 		a.broadcastUI()
+	})
+	a.kvmSvc = kvm.NewService(a.store, a.brSvc, func() {
+		a.broadcastUI()
+	})
+	a.brSvc.SetIncomingClipboardFilesHandler(func(paths []string) {
+		a.kvmSvc.AcceptIncomingClipboardFiles(paths)
 	})
 	return a
 }
@@ -191,11 +194,13 @@ func (a *App) registerRoutes(mux *http.ServeMux) {
 
 	mux.HandleFunc("/api/config/save", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Role       string `json:"role"`
-			DeviceName string `json:"deviceName"`
-			RemoteHost string `json:"remoteHost"`
-			PeerName   string `json:"peerName"`
-			MacKeymap  bool   `json:"macKeymap"`
+			Role               string `json:"role"`
+			DeviceName         string `json:"deviceName"`
+			RemoteHost         string `json:"remoteHost"`
+			PeerName           string `json:"peerName"`
+			MacKeymap          bool   `json:"macKeymap"`
+			HandoffEnabled     bool   `json:"handoffEnabled"`
+			HandoffCloseSource bool   `json:"handoffCloseSource"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
@@ -213,12 +218,22 @@ func (a *App) registerRoutes(mux *http.ServeMux) {
 				c.PeerName = req.PeerName
 			}
 			c.MacKeymap = req.MacKeymap
+			c.HandoffEnabled = req.HandoffEnabled
+			c.HandoffCloseSource = req.HandoffCloseSource
 		})
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
 		a.applyAll(cfg)
+		writeJSON(w, http.StatusOK, a.snapshot())
+	})
+
+	mux.HandleFunc("/api/handoff/trigger", func(w http.ResponseWriter, _ *http.Request) {
+		if err := a.kvmSvc.TriggerHandoff(0); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
 		writeJSON(w, http.StatusOK, a.snapshot())
 	})
 

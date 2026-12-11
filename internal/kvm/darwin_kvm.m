@@ -7,28 +7,150 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <time.h>
 #include "darwin_kvm.h"
 
-extern void goDarwinLocalMouse(double x, double y, double dx, double dy);
+typedef int CGSConnectionID;
+extern CGSConnectionID _CGSDefaultConnection(void);
+extern CGError CGSSetConnectionProperty(CGSConnectionID cid, CGSConnectionID targetCID, CFStringRef key, CFTypeRef value);
+
+extern void goDarwinLocalMouse(double x, double y, double dx, double dy, int isDrag);
 extern void goDarwinRemoteDelta(double dx, double dy);
 extern void goDarwinRemoteButton(int btn, int down);
 extern void goDarwinRemoteWheel(int dy, int dx);
 extern void goDarwinRemoteKey(int keyCode, int down);
 extern void goDarwinEscapeRemote(void);
+extern void goDarwinHotkeyHandoff(void);
 
 static atomic_int g_remoteActive = 0;
 static atomic_int g_tapRunning = 0;
 static CFMachPortRef g_eventTap = NULL;
 static CFRunLoopRef g_tapLoop = NULL;
 
-static NSWindow *g_shieldWindow = nil;
+static NSMutableArray<NSWindow *> *g_shieldWindows = nil;
 static NSCursor *g_emptyCursor = nil;
-static int g_cursorHidden = 0;
+static atomic_int g_cursorHidden = 0;
+static uint64_t g_enterTimeNs = 0;
+static uint64_t g_lastRehideNs = 0;
 
 static CGPoint g_parkedCenter = {0, 0};
 static double g_warpDeltaX = 0;
 static double g_warpDeltaY = 0;
 static int g_warpPending = 0;
+
+// Window-drag-to-edge handoff tracking
+static int g_leftDragActive = 0;
+static CGWindowID g_dragWinID = 0;
+static int g_dragWinPID = 0;
+static double g_dragWinInitX = 0;
+static double g_dragWinInitY = 0;
+static double g_dragStartX = 0;
+static double g_dragStartY = 0;
+
+static void recordWindowUnderClick(CGPoint pt) {
+	g_leftDragActive = 0;
+	g_dragWinID = 0;
+	g_dragWinPID = 0;
+
+	CFArrayRef list = CGWindowListCopyWindowInfo(
+		kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+		kCGNullWindowID
+	);
+	if (list == NULL) return;
+
+	pid_t selfPID = getpid();
+	CFIndex count = CFArrayGetCount(list);
+	for (CFIndex i = 0; i < count; i++) {
+		CFDictionaryRef info = (CFDictionaryRef)CFArrayGetValueAtIndex(list, i);
+		CFNumberRef layerNum = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowLayer);
+		int layer = -1;
+		if (layerNum != NULL) CFNumberGetValue(layerNum, kCFNumberIntType, &layer);
+		if (layer != 0) continue;
+
+		CFNumberRef pidNum = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowOwnerPID);
+		int ownerPID = 0;
+		if (pidNum != NULL) CFNumberGetValue(pidNum, kCFNumberIntType, &ownerPID);
+		if (ownerPID <= 0 || ownerPID == (int)selfPID) continue;
+
+		CFDictionaryRef boundsDict = (CFDictionaryRef)CFDictionaryGetValue(info, kCGWindowBounds);
+		CGRect bounds;
+		if (boundsDict == NULL || !CGRectMakeWithDictionaryRepresentation(boundsDict, &bounds)) continue;
+		if (!CGRectContainsPoint(bounds, pt)) continue;
+
+		CFNumberRef winIDNum = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowNumber);
+		uint32_t winID = 0;
+		if (winIDNum != NULL) CFNumberGetValue(winIDNum, kCFNumberSInt32Type, &winID);
+
+		g_dragWinID = (CGWindowID)winID;
+		g_dragWinPID = ownerPID;
+		g_dragWinInitX = bounds.origin.x;
+		g_dragWinInitY = bounds.origin.y;
+		g_dragStartX = pt.x;
+		g_dragStartY = pt.y;
+		g_leftDragActive = 1;
+		break;
+	}
+	CFRelease(list);
+}
+
+int darwinConsumeWindowDragHandoff(double seamX, double seamY) {
+	if (!g_leftDragActive || g_dragWinID == 0 || g_dragWinPID <= 0) {
+		return 0;
+	}
+
+	double curX = g_dragWinInitX;
+	double curY = g_dragWinInitY;
+	CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, g_dragWinID);
+	if (list != NULL) {
+		if (CFArrayGetCount(list) > 0) {
+			CFDictionaryRef info = (CFDictionaryRef)CFArrayGetValueAtIndex(list, 0);
+			CFDictionaryRef boundsDict = (CFDictionaryRef)CFDictionaryGetValue(info, kCGWindowBounds);
+			CGRect bounds;
+			if (boundsDict != NULL && CGRectMakeWithDictionaryRepresentation(boundsDict, &bounds)) {
+				curX = bounds.origin.x;
+				curY = bounds.origin.y;
+			}
+		}
+		CFRelease(list);
+	}
+
+	int winMoved = (fabs(curX - g_dragWinInitX) + fabs(curY - g_dragWinInitY)) >= 16.0;
+	double relStartY = g_dragStartY - g_dragWinInitY;
+	int chromeBarDrag = (relStartY >= 0.0 && relStartY <= 86.0 && hypot(seamX - g_dragStartX, seamY - g_dragStartY) >= 42.0);
+
+	if (!winMoved && !chromeBarDrag) {
+		return 0;
+	}
+
+	int targetPID = g_dragWinPID;
+	g_leftDragActive = 0;
+	g_dragWinID = 0;
+	g_dragWinPID = 0;
+
+	// Synthesize local LeftMouseUp so macOS drops the window drag cleanly before handoff
+	CGEventRef upEv = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp, CGPointMake(seamX, seamY), kCGMouseButtonLeft);
+	if (upEv != NULL) {
+		CGEventPost(kCGHIDEventTap, upEv);
+		CFRelease(upEv);
+	}
+	return targetPID;
+}
+
+static uint64_t monotonicNs(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+// Allows DeskLink to hide/show the system hardware cursor even while another app is focused in foreground.
+static void enableBackgroundCursorControl(void) {
+	CFStringRef key = CFStringCreateWithCString(kCFAllocatorDefault, "SetsCursorInBackground", kCFStringEncodingUTF8);
+	if (key != NULL) {
+		CGSConnectionID cid = _CGSDefaultConnection();
+		CGSSetConnectionProperty(cid, cid, key, kCFBooleanTrue);
+		CFRelease(key);
+	}
+}
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -45,14 +167,46 @@ static void disableQuartzWarpSuppression(void) {
 }
 #pragma clang diagnostic pop
 
+static NSCursor *ensureBlankCursor(void) {
+	if (g_emptyCursor == nil) {
+		NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(16, 16)];
+		[img lockFocus];
+		[[NSColor clearColor] set];
+		NSRectFill(NSMakeRect(0, 0, 16, 16));
+		[img unlockFocus];
+		g_emptyCursor = [[NSCursor alloc] initWithImage:img hotSpot:NSMakePoint(8, 8)];
+	}
+	return g_emptyCursor;
+}
+
 @interface DeskLinkShieldView : NSView
 @end
 
 @implementation DeskLinkShieldView
-- (void)resetCursorRects {
-	if (g_emptyCursor != nil) {
-		[self addCursorRect:[self bounds] cursor:g_emptyCursor];
+- (void)updateTrackingAreas {
+	[super updateTrackingAreas];
+	for (NSTrackingArea *area in [self trackingAreas]) {
+		[self removeTrackingArea:area];
 	}
+	NSTrackingAreaOptions opts =
+		NSTrackingCursorUpdate |
+		NSTrackingMouseEnteredAndExited |
+		NSTrackingActiveAlways |
+		NSTrackingInVisibleRect;
+	NSTrackingArea *ta = [[NSTrackingArea alloc] initWithRect:[self bounds] options:opts owner:self userInfo:nil];
+	[self addTrackingArea:ta];
+}
+- (void)cursorUpdate:(NSEvent *)event {
+	(void)event;
+	[ensureBlankCursor() set];
+}
+- (void)mouseEntered:(NSEvent *)event {
+	(void)event;
+	[ensureBlankCursor() set];
+}
+- (void)resetCursorRects {
+	[super resetCursorRects];
+	[self addCursorRect:[self bounds] cursor:ensureBlankCursor()];
 }
 @end
 
@@ -64,45 +218,51 @@ static void disableQuartzWarpSuppression(void) {
 - (BOOL)canBecomeMainWindow { return NO; }
 @end
 
-static void ensureEmptyCursorAndShield(CGPoint quartzCenter) {
-	if (g_emptyCursor == nil) {
-		NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(16, 16)];
-		[img lockFocus];
-		[[NSColor clearColor] set];
-		NSRectFill(NSMakeRect(0, 0, 16, 16));
-		[img unlockFocus];
-		g_emptyCursor = [[NSCursor alloc] initWithImage:img hotSpot:NSMakePoint(8, 8)];
+static void hideShieldWindowsOnMain(void) {
+	if (g_shieldWindows != nil) {
+		for (NSWindow *w in g_shieldWindows) {
+			[w orderOut:nil];
+		}
+		[g_shieldWindows removeAllObjects];
 	}
+}
 
-	NSScreen *primary = [[NSScreen screens] firstObject];
-	CGFloat primaryH = primary ? primary.frame.size.height : 900.0;
-	CGFloat cocoaX = quartzCenter.x - 16.0;
-	CGFloat cocoaY = (primaryH - quartzCenter.y) - 16.0;
-	NSRect rect = NSMakeRect(cocoaX, cocoaY, 32.0, 32.0);
+static void showShieldWindowsOnMain(void) {
+	if (g_shieldWindows == nil) {
+		g_shieldWindows = [[NSMutableArray alloc] init];
+	}
+	hideShieldWindowsOnMain();
+	ensureBlankCursor();
 
-	if (g_shieldWindow == nil) {
-		g_shieldWindow = [[DeskLinkShieldWindow alloc]
-			initWithContentRect:rect
+	for (NSScreen *scr in [NSScreen screens]) {
+		NSRect frame = [scr frame];
+		DeskLinkShieldWindow *w = [[DeskLinkShieldWindow alloc]
+			initWithContentRect:frame
 			styleMask:NSWindowStyleMaskBorderless
 			backing:NSBackingStoreBuffered
 			defer:NO];
-		[g_shieldWindow setBackgroundColor:[NSColor clearColor]];
-		[g_shieldWindow setOpaque:NO];
-		[g_shieldWindow setHasShadow:NO];
-		[g_shieldWindow setAlphaValue:0.01];
-		[g_shieldWindow setIgnoresMouseEvents:NO];
-		[g_shieldWindow setLevel:kCGMaximumWindowLevel];
-		[g_shieldWindow setCollectionBehavior:(
+		[w setReleasedWhenClosed:NO];
+		[w setOpaque:NO];
+		// Subtle non-zero alpha (1/255) ensures macOS WindowServer hit-tests this shield for cursor updates
+		[w setBackgroundColor:[NSColor colorWithCalibratedWhite:0.0 alpha:0.004]];
+		[w setAlphaValue:1.0];
+		[w setHasShadow:NO];
+		[w setIgnoresMouseEvents:NO];
+		[w setLevel:kCGMaximumWindowLevel];
+		[w setCollectionBehavior:(
 			NSWindowCollectionBehaviorCanJoinAllSpaces |
 			NSWindowCollectionBehaviorFullScreenAuxiliary |
 			NSWindowCollectionBehaviorStationary |
 			NSWindowCollectionBehaviorIgnoresCycle
 		)];
-		DeskLinkShieldView *view = [[DeskLinkShieldView alloc] initWithFrame:NSMakeRect(0, 0, 32, 32)];
-		[g_shieldWindow setContentView:view];
-	} else {
-		[g_shieldWindow setFrame:rect display:NO];
+		DeskLinkShieldView *view = [[DeskLinkShieldView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
+		[w setContentView:view];
+		[w setFrame:frame display:NO];
+		[w orderFrontRegardless];
+		[w invalidateCursorRectsForView:view];
+		[g_shieldWindows addObject:w];
 	}
+	[ensureBlankCursor() set];
 }
 
 static CGPoint mainScreenQuartzCenter(void) {
@@ -110,8 +270,35 @@ static CGPoint mainScreenQuartzCenter(void) {
 	return CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b));
 }
 
+static void forceHideHardwareCursor(void) {
+	enableBackgroundCursorControl();
+	if (atomic_exchange(&g_cursorHidden, 1) == 0) {
+		CGDisplayHideCursor(kCGNullDirectDisplay);
+	}
+}
+
+static void refreshHideHardwareCursor(void) {
+	enableBackgroundCursorControl();
+	if (atomic_load(&g_cursorHidden)) {
+		CGDisplayShowCursor(kCGNullDirectDisplay);
+		CGDisplayHideCursor(kCGNullDirectDisplay);
+	} else {
+		atomic_store(&g_cursorHidden, 1);
+		CGDisplayHideCursor(kCGNullDirectDisplay);
+	}
+}
+
+static void forceShowHardwareCursor(void) {
+	enableBackgroundCursorControl();
+	if (atomic_exchange(&g_cursorHidden, 0) == 1) {
+		CGDisplayShowCursor(kCGNullDirectDisplay);
+	}
+}
+
 void darwinEnterRemote(void) {
 	disableQuartzWarpSuppression();
+	enableBackgroundCursorControl();
+
 	CGPoint center = mainScreenQuartzCenter();
 	g_parkedCenter = center;
 
@@ -129,21 +316,18 @@ void darwinEnterRemote(void) {
 	}
 
 	atomic_store(&g_remoteActive, 1);
+	g_enterTimeNs = monotonicNs();
+	forceHideHardwareCursor();
 	CGWarpMouseCursorPosition(center);
 	CGAssociateMouseAndMouseCursorPosition(false);
 
 	dispatch_async(dispatch_get_main_queue(), ^{
 		@autoreleasepool {
-			ensureEmptyCursorAndShield(center);
-			[g_shieldWindow orderFrontRegardless];
-			[g_shieldWindow invalidateCursorRectsForView:[g_shieldWindow contentView]];
-			if (g_emptyCursor) {
-				[g_emptyCursor set];
+			if (!atomic_load(&g_remoteActive)) {
+				return;
 			}
-			if (!g_cursorHidden) {
-				CGDisplayHideCursor(kCGNullDirectDisplay);
-				g_cursorHidden = 1;
-			}
+			showShieldWindowsOnMain();
+			forceHideHardwareCursor();
 		}
 	});
 }
@@ -156,16 +340,15 @@ void darwinLeaveRemote(double hostX, double hostY) {
 	if (hostX >= -10000 && hostY >= -10000) {
 		CGWarpMouseCursorPosition(CGPointMake(hostX, hostY));
 	}
+	forceShowHardwareCursor();
 
 	dispatch_async(dispatch_get_main_queue(), ^{
 		@autoreleasepool {
-			if (g_shieldWindow != nil) {
-				[g_shieldWindow orderOut:nil];
+			if (atomic_load(&g_remoteActive)) {
+				return;
 			}
-			if (g_cursorHidden) {
-				CGDisplayShowCursor(kCGNullDirectDisplay);
-				g_cursorHidden = 0;
-			}
+			hideShieldWindowsOnMain();
+			forceShowHardwareCursor();
 			[[NSCursor arrowCursor] set];
 		}
 	});
@@ -213,6 +396,28 @@ static CGEventRef deskLinkTapCallback(CGEventTapProxy proxy, CGEventType type, C
 	int remote = atomic_load(&g_remoteActive);
 
 	if (!remote) {
+		if (type == kCGEventLeftMouseDown) {
+			recordWindowUnderClick(CGEventGetLocation(event));
+			return event;
+		}
+		if (type == kCGEventLeftMouseUp) {
+			g_leftDragActive = 0;
+			g_dragWinID = 0;
+			return event;
+		}
+		if (type == kCGEventKeyDown) {
+			CGKeyCode kc = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+			CGEventFlags flags = CGEventGetFlags(event);
+			// Global Handoff Hotkey on Mac: Ctrl + Option + Cmd + H (0x04) or UpArrow (0x7E)
+			if ((kc == 0x04 || kc == 0x7E) &&
+				(flags & kCGEventFlagMaskControl) &&
+				(flags & kCGEventFlagMaskAlternate) &&
+				(flags & kCGEventFlagMaskCommand)) {
+				goDarwinHotkeyHandoff();
+				return NULL;
+			}
+			return event;
+		}
 		if (type == kCGEventMouseMoved ||
 			type == kCGEventLeftMouseDragged ||
 			type == kCGEventRightMouseDragged ||
@@ -221,7 +426,8 @@ static CGEventRef deskLinkTapCallback(CGEventTapProxy proxy, CGEventType type, C
 			double dx = (double)CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
 			double dy = (double)CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
 			if (dx != 0 || dy != 0) {
-				goDarwinLocalMouse(loc.x, loc.y, dx, dy);
+				int isDrag = (type == kCGEventLeftMouseDragged && g_leftDragActive) ? 1 : 0;
+				goDarwinLocalMouse(loc.x, loc.y, dx, dy, isDrag);
 			}
 		}
 		return event;
@@ -235,7 +441,6 @@ static CGEventRef deskLinkTapCallback(CGEventTapProxy proxy, CGEventType type, C
 		double dx = (double)CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
 		double dy = (double)CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
 
-		// Cancel out synthetic delta generated by CGWarpMouseCursorPosition(center)
 		if (g_warpPending > 0) {
 			double rdx = dx - g_warpDeltaX;
 			double rdy = dy - g_warpDeltaY;
@@ -248,14 +453,29 @@ static CGEventRef deskLinkTapCallback(CGEventTapProxy proxy, CGEventType type, C
 			}
 		}
 
-		// Re-pin if a Space transition or foreground app re-associated mouse cursor
 		CGPoint loc = CGEventGetLocation(event);
+		int repinned = 0;
 		if (fabs(loc.x - g_parkedCenter.x) > 1.5 || fabs(loc.y - g_parkedCenter.y) > 1.5) {
 			CGWarpMouseCursorPosition(g_parkedCenter);
 			CGAssociateMouseAndMouseCursorPosition(false);
 			g_warpDeltaX = round(g_parkedCenter.x - loc.x);
 			g_warpDeltaY = round(g_parkedCenter.y - loc.y);
 			g_warpPending = 12;
+			repinned = 1;
+		}
+
+		// Compensating re-hide during initial entry or after a Space switch re-pins cursor
+		uint64_t now = monotonicNs();
+		if ((repinned || (now - g_enterTimeNs < 1200000000ULL)) && (now - g_lastRehideNs > 150000000ULL)) {
+			g_lastRehideNs = now;
+			refreshHideHardwareCursor();
+			dispatch_async(dispatch_get_main_queue(), ^{
+				@autoreleasepool {
+					if (atomic_load(&g_remoteActive)) {
+						[ensureBlankCursor() set];
+					}
+				}
+			});
 		}
 
 		if (dx != 0 || dy != 0) {
@@ -366,6 +586,7 @@ static void *tapThreadMain(void *arg) {
 	}
 	g_eventTap = tap;
 	disableQuartzWarpSuppression();
+	enableBackgroundCursorControl();
 	CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
 	g_tapLoop = CFRunLoopGetCurrent();
 	CFRunLoopAddSource(g_tapLoop, src, kCFRunLoopCommonModes);
@@ -505,6 +726,93 @@ void darwinSetPasteboardText(const char *utf8) {
 		[pb clearContents];
 		[pb setString:str forType:NSPasteboardTypeString];
 	}
+}
+
+static void runMainSync(void (^block)(void)) {
+	if ([NSThread isMainThread]) {
+		block();
+	} else {
+		dispatch_sync(dispatch_get_main_queue(), block);
+	}
+}
+
+char *darwinGetPasteboardFiles(const char *stageDir) {
+	__block char *result = NULL;
+	runMainSync(^{
+		@autoreleasepool {
+			NSPasteboard *pb = [NSPasteboard generalPasteboard];
+			NSDictionary *opts = @{ NSPasteboardURLReadingFileURLsOnlyKey: @YES };
+			NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[[NSURL class]] options:opts];
+			if (urls != nil && [urls count] > 0) {
+				NSMutableArray<NSString *> *valid = [NSMutableArray array];
+				NSFileManager *fm = [NSFileManager defaultManager];
+				for (NSURL *u in urls) {
+					NSString *p = [u path];
+					BOOL isDir = NO;
+					if (p != nil && [fm fileExistsAtPath:p isDirectory:&isDir] && !isDir) {
+						[valid addObject:p];
+					}
+				}
+				if ([valid count] > 0) {
+					NSString *joined = [valid componentsJoinedByString:@"\n"];
+					const char *cstr = [joined UTF8String];
+					if (cstr != NULL) result = strdup(cstr);
+					return;
+				}
+			}
+
+			// Screenshot-to-clipboard support (PNG/TIFF without plain text string)
+			NSString *plain = [pb stringForType:NSPasteboardTypeString];
+			if ((plain == nil || [plain length] == 0) && stageDir != NULL) {
+				NSData *pngData = [pb dataForType:NSPasteboardTypePNG];
+				if (pngData == nil) {
+					NSData *tiffData = [pb dataForType:NSPasteboardTypeTIFF];
+					if (tiffData != nil) {
+						NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiffData];
+						if (rep != nil) {
+							pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+						}
+					}
+				}
+				if (pngData != nil && [pngData length] > 0) {
+					NSString *dir = [NSString stringWithUTF8String:stageDir];
+					[[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+					NSString *fname = [NSString stringWithFormat:@"screenshot_%lld.png", (long long)time(NULL)];
+					NSString *full = [dir stringByAppendingPathComponent:fname];
+					if ([pngData writeToFile:full atomically:YES]) {
+						const char *cstr = [full UTF8String];
+						if (cstr != NULL) result = strdup(cstr);
+					}
+				}
+			}
+		}
+	});
+	return result;
+}
+
+void darwinSetPasteboardFiles(const char *newlinePaths) {
+	if (newlinePaths == NULL) return;
+	NSString *raw = [NSString stringWithUTF8String:newlinePaths];
+	if (raw == nil || [raw length] == 0) return;
+
+	runMainSync(^{
+		@autoreleasepool {
+			NSArray<NSString *> *lines = [raw componentsSeparatedByString:@"\n"];
+			NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+			NSFileManager *fm = [NSFileManager defaultManager];
+			for (NSString *line in lines) {
+				if ([line length] > 0 && [fm fileExistsAtPath:line]) {
+					NSURL *u = [NSURL fileURLWithPath:line];
+					if (u != nil) [urls addObject:u];
+				}
+			}
+			if ([urls count] > 0) {
+				NSPasteboard *pb = [NSPasteboard generalPasteboard];
+				[pb clearContents];
+				[pb writeObjects:urls];
+			}
+		}
+	});
 }
 
 void darwinInjectMouseAbs(double x, double y) {

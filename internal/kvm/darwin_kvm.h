@@ -21,6 +21,9 @@ int darwinGetDisplays(dl_display_t *out, int maxCount);
 long darwinPasteboardSeq(void);
 char *darwinGetPasteboardText(void);
 void darwinSetPasteboardText(const char *utf8);
+char *darwinGetPasteboardFiles(const char *stageDir);
+void darwinSetPasteboardFiles(const char *newlinePaths);
+int darwinConsumeWindowDragHandoff(double seamX, double seamY);
 void darwinInjectMouseAbs(double x, double y);
 
 #endif

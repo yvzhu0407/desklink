@@ -12,17 +12,19 @@ import "C"
 
 import (
 	"desklink/internal/layout"
+	"strings"
 	"sync"
 	"unsafe"
 )
 
 type captureHandlers struct {
-	onLocalMouse   func(x, y, dx, dy float64)
-	onRemoteDelta  func(dx, dy float64)
-	onRemoteButton func(btn uint8, down bool)
-	onRemoteWheel  func(dy, dx int16)
-	onRemoteKey    func(macKeyCode uint16, down bool)
-	onEscape       func()
+	onLocalMouse    func(x, y, dx, dy float64, isDrag bool)
+	onRemoteDelta   func(dx, dy float64)
+	onRemoteButton  func(btn uint8, down bool)
+	onRemoteWheel   func(dy, dx int16)
+	onRemoteKey     func(macKeyCode uint16, down bool)
+	onEscape        func()
+	onHotkeyHandoff func()
 }
 
 var (
@@ -31,12 +33,12 @@ var (
 )
 
 //export goDarwinLocalMouse
-func goDarwinLocalMouse(x, y, dx, dy C.double) {
+func goDarwinLocalMouse(x, y, dx, dy C.double, isDrag C.int) {
 	darwinMu.RLock()
 	fn := darwinHandlers.onLocalMouse
 	darwinMu.RUnlock()
 	if fn != nil {
-		fn(float64(x), float64(y), float64(dx), float64(dy))
+		fn(float64(x), float64(y), float64(dx), float64(dy), isDrag != 0)
 	}
 }
 
@@ -88,6 +90,20 @@ func goDarwinEscapeRemote() {
 	if fn != nil {
 		fn()
 	}
+}
+
+//export goDarwinHotkeyHandoff
+func goDarwinHotkeyHandoff() {
+	darwinMu.RLock()
+	fn := darwinHandlers.onHotkeyHandoff
+	darwinMu.RUnlock()
+	if fn != nil {
+		go fn()
+	}
+}
+
+func platformConsumeDraggedWindowPID(seamX, seamY float64) int {
+	return int(C.darwinConsumeWindowDragHandoff(C.double(seamX), C.double(seamY)))
 }
 
 func platformCheckPermission(prompt bool) bool {
@@ -174,6 +190,35 @@ func platformSetClipboard(text string) {
 	C.darwinSetPasteboardText(cs)
 }
 
+func platformGetClipboardFiles(stageDir string) []string {
+	cs := C.CString(stageDir)
+	defer C.free(unsafe.Pointer(cs))
+	ptr := C.darwinGetPasteboardFiles(cs)
+	if ptr == nil {
+		return nil
+	}
+	defer C.free(unsafe.Pointer(ptr))
+	raw := C.GoString(ptr)
+	var out []string
+	for _, line := range strings.Split(raw, "\n") {
+		p := strings.TrimSpace(line)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func platformSetClipboardFiles(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	joined := strings.Join(paths, "\n")
+	cs := C.CString(joined)
+	defer C.free(unsafe.Pointer(cs))
+	C.darwinSetPasteboardFiles(cs)
+}
+
 func platformInjectMouseAbs(x, y int32) {
 	b := platformVirtualBounds()
 	C.darwinInjectMouseAbs(C.double(b.X)+C.double(x), C.double(b.Y)+C.double(y))
@@ -183,3 +228,4 @@ func platformInjectMouseButton(_ uint8, _ bool) {}
 func platformInjectMouseWheel(_, _ int16)       {}
 func platformInjectKey(_ uint16, _, _ bool)     {}
 func platformReleaseAllInjected()               {}
+func platformSetClientCursorVisible(_ bool)     {}

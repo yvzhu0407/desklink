@@ -38,6 +38,8 @@ interface AppConfig {
   shareEnabled: boolean
   downloadsSync: boolean
   macKeymap: boolean
+  handoffEnabled: boolean
+  handoffCloseSource: boolean
   layout: ScreenLayout
 }
 
@@ -55,6 +57,7 @@ interface KVMStatus {
   peerScreenW: number
   peerScreenH: number
   latencyMs: number
+  lastHandoff: string
   localIPs: string[]
 }
 
@@ -108,6 +111,8 @@ const cfg = ref<AppConfig>({
   shareEnabled: true,
   downloadsSync: true,
   macKeymap: true,
+  handoffEnabled: true,
+  handoffCloseSource: true,
   layout: { targetId: 0, side: 'top', slide: 0 },
 })
 
@@ -125,6 +130,7 @@ const kvm = ref<KVMStatus>({
   peerScreenW: 1920,
   peerScreenH: 1080,
   latencyMs: 0,
+  lastHandoff: '',
   localIPs: [],
 })
 
@@ -149,6 +155,8 @@ const draft = reactive({
   remoteHost: '',
   peerName: '',
   macKeymap: true,
+  handoffEnabled: true,
+  handoffCloseSource: true,
 })
 let draftLoaded = false
 
@@ -181,6 +189,8 @@ function applyState(data: { config: AppConfig; kvm: KVMStatus; bridge: BridgeSna
     draft.remoteHost = data.config.remoteHost
     draft.peerName = data.config.peerName
     draft.macKeymap = data.config.macKeymap
+    draft.handoffEnabled = data.config.handoffEnabled
+    draft.handoffCloseSource = data.config.handoffCloseSource
     draftLoaded = true
   }
 }
@@ -716,6 +726,16 @@ async function toggleMacKeymap() {
   await saveSettings()
 }
 
+async function toggleHandoffEnabled() {
+  draft.handoffEnabled = !draft.handoffEnabled
+  await saveSettings()
+}
+
+async function toggleHandoffCloseSource() {
+  draft.handoffCloseSource = !draft.handoffCloseSource
+  await saveSettings()
+}
+
 async function quitApp() {
   await apiPost('/api/quit')
 }
@@ -899,7 +919,9 @@ onUnmounted(() => {
             <div class="mon-meta mono">{{ peerPhysSize.w }}×{{ peerPhysSize.h }}</div>
           </div>
 
-          <div class="canvas-hint">沿任意屏幕边缘或转角自由拖动 · 双击居中对齐</div>
+          <div class="canvas-hint">
+            {{ cfg.handoffEnabled ? '拖动屏幕调整位置 · 拖拽窗口过界或按 ⌃⌥⌘H 投放至客户端' : '沿任意屏幕边缘或转角自由拖动 · 双击居中对齐' }}
+          </div>
         </div>
 
         <div class="display-canvas" v-else style="display: flex; align-items: center; justify-content: center">
@@ -916,8 +938,9 @@ onUnmounted(() => {
         <div class="screen-footer">
           <div class="footer-item">
             <span class="dot" :class="{ on: cfg.shareEnabled && isConnected }"></span>
-            <span>{{ cfg.shareEnabled ? '键鼠、剪贴板与下载目录同步中' : '共享已暂停' }}</span>
-            <span v-if="bridge.lastSyncedFile" class="footer-file mono">{{ bridge.lastSyncedFile }}</span>
+            <span>{{ cfg.shareEnabled ? '键鼠、文件剪贴板与下载目录同步中' : '共享已暂停' }}</span>
+            <span v-if="kvm.lastHandoff" class="footer-file mono" :title="kvm.lastHandoff">投放: {{ kvm.lastHandoff }}</span>
+            <span v-else-if="bridge.lastSyncedFile" class="footer-file mono">{{ bridge.lastSyncedFile }}</span>
           </div>
           <span class="mono" v-if="isServer && kvm.localIPs.length">{{ kvm.localIPs[0] }}</span>
         </div>
@@ -1094,6 +1117,30 @@ onUnmounted(() => {
             class="switch"
             :class="{ checked: draft.macKeymap }"
             @click="toggleMacKeymap"
+          ></button>
+        </div>
+
+        <div class="form-row" v-if="draft.role === 'server'">
+          <div class="row-label">
+            <span>跨屏窗口与网页投放</span>
+            <span class="row-sub">拖拽浏览器/文档/应用撞击跨屏边或按 ⌃⌥⌘H 投放到客户端运行</span>
+          </div>
+          <button
+            class="switch"
+            :class="{ checked: draft.handoffEnabled }"
+            @click="toggleHandoffEnabled"
+          ></button>
+        </div>
+
+        <div class="form-row" v-if="draft.role === 'server' && draft.handoffEnabled">
+          <div class="row-label">
+            <span>投放后关闭本机原页面释放内存</span>
+            <span class="row-sub">浏览器标签或文档投放到客户端后自动关闭 Mac 原窗口</span>
+          </div>
+          <button
+            class="switch"
+            :class="{ checked: draft.handoffCloseSource }"
+            @click="toggleHandoffCloseSource"
           ></button>
         </div>
 

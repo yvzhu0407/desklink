@@ -5,8 +5,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"desklink/internal/config"
+	"desklink/internal/handoff"
 	"desklink/internal/layout"
 	"encoding/binary"
+	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -14,11 +17,23 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+type BridgeConnector interface {
+	ClipboardStageDir() string
+	StageLocalFile(localPath string) (string, error)
+	SetPortShared(port int, shared bool, label string)
+	PushClipboardFilesToServer(localPaths []string) error
+	PullStagedClipboardFiles(items []struct {
+		Token string `json:"token"`
+		Name  string `json:"name"`
+	}) ([]string, error)
+}
 
 type StatusSnapshot struct {
 	Running              bool             `json:"running"`
@@ -34,21 +49,26 @@ type StatusSnapshot struct {
 	PeerScreenW          int              `json:"peerScreenW"`
 	PeerScreenH          int              `json:"peerScreenH"`
 	LatencyMs            int64            `json:"latencyMs"`
+	LastHandoff          string           `json:"lastHandoff"`
 	LocalIPs             []string         `json:"localIPs"`
 }
 
 type Service struct {
 	mu       sync.Mutex
 	store    *config.Store
+	bridge   BridgeConnector
 	onChange func()
 
-	role         string
-	kvmPort      int
-	deviceName   string
-	remoteHost   string
-	shareEnabled bool
-	macKeymap    bool
-	screenLayout config.ScreenLayout
+	role               string
+	kvmPort            int
+	bridgePort         int
+	deviceName         string
+	remoteHost         string
+	shareEnabled       bool
+	macKeymap          bool
+	handoffEnabled     bool
+	handoffCloseSource bool
+	screenLayout       config.ScreenLayout
 
 	loopCancel context.CancelFunc
 	serverLn   net.Listener
@@ -64,34 +84,41 @@ type Service struct {
 	peerH        int
 	latencyMs    int64
 
-	inRemote  bool
-	remoteX   float64
-	remoteY   float64
-	enteredAt time.Time
-	leftAt    time.Time
+	inRemote      bool
+	remoteX       float64
+	remoteY       float64
+	enteredAt     time.Time
+	leftAt        time.Time
+	lastHandoffAt time.Time
+	lastHandoff   string
 
 	clipMu       sync.Mutex
 	lastClipHash [32]byte
 }
 
-func NewService(store *config.Store, onChange func()) *Service {
+func NewService(store *config.Store, br BridgeConnector, onChange func()) *Service {
 	cfg := store.Get()
 	s := &Service{
-		store:        store,
-		onChange:     onChange,
-		peerName:     cfg.PeerName,
-		peerW:        cfg.PeerWidth,
-		peerH:        cfg.PeerHeight,
-		macKeymap:    cfg.MacKeymap,
-		screenLayout: cfg.Layout,
+		store:              store,
+		bridge:             br,
+		onChange:           onChange,
+		peerName:           cfg.PeerName,
+		peerW:              cfg.PeerWidth,
+		peerH:              cfg.PeerHeight,
+		bridgePort:         cfg.BridgePort,
+		macKeymap:          cfg.MacKeymap,
+		handoffEnabled:     cfg.HandoffEnabled,
+		handoffCloseSource: cfg.HandoffCloseSource,
+		screenLayout:       cfg.Layout,
 	}
 	platformSetCaptureCallbacks(captureHandlers{
-		onLocalMouse:   s.handleLocalMouse,
-		onRemoteDelta:  s.handleRemoteDelta,
-		onRemoteButton: s.handleRemoteButton,
-		onRemoteWheel:  s.handleRemoteWheel,
-		onRemoteKey:    s.handleRemoteKey,
-		onEscape:       s.forceExitRemoteCenter,
+		onLocalMouse:    s.handleLocalMouse,
+		onRemoteDelta:   s.handleRemoteDelta,
+		onRemoteButton:  s.handleRemoteButton,
+		onRemoteWheel:   s.handleRemoteWheel,
+		onRemoteKey:     s.handleRemoteKey,
+		onEscape:        s.forceExitRemoteCenter,
+		onHotkeyHandoff: func() { _ = s.TriggerHandoff(0) },
 	})
 	return s
 }
@@ -122,7 +149,10 @@ func (s *Service) isServerRunning() bool {
 func (s *Service) ApplyConfig(cfg config.Config) {
 	s.mu.Lock()
 	s.deviceName = cfg.DeviceName
+	s.bridgePort = cfg.BridgePort
 	s.macKeymap = cfg.MacKeymap
+	s.handoffEnabled = cfg.HandoffEnabled
+	s.handoffCloseSource = cfg.HandoffCloseSource
 	s.screenLayout = cfg.Layout
 	if cfg.PeerName != "" && s.peerName == "" {
 		s.peerName = cfg.PeerName
@@ -176,6 +206,7 @@ func (s *Service) Stop() {
 	s.forceExitRemoteCenter()
 	platformStopCapture()
 	platformReleaseAllInjected()
+	platformSetClientCursorVisible(true)
 
 	s.mu.Lock()
 	cancel := s.loopCancel
@@ -222,6 +253,7 @@ func (s *Service) Snapshot() StatusSnapshot {
 		PeerScreenW:          s.peerW,
 		PeerScreenH:          s.peerH,
 		LatencyMs:            s.latencyMs,
+		LastHandoff:          s.lastHandoff,
 		LocalIPs:             localIPv4List(),
 	}
 	s.mu.Unlock()
@@ -425,6 +457,11 @@ func (s *Service) handleSession(ctx context.Context, conn net.Conn, isServer boo
 	}
 	s.notify()
 
+	// When acting as Client, hide idle Windows cursor while Host owns active control
+	if !isServer {
+		platformSetClientCursorVisible(false)
+	}
+
 	sessCtx, sessCancel := context.WithCancel(ctx)
 	defer func() {
 		sessCancel()
@@ -433,6 +470,7 @@ func (s *Service) handleSession(ctx context.Context, conn net.Conn, isServer boo
 			s.forceExitRemoteCenter()
 		} else {
 			platformReleaseAllInjected()
+			platformSetClientCursorVisible(true)
 		}
 		s.mu.Lock()
 		if s.activeConn == conn {
@@ -480,6 +518,7 @@ func (s *Service) handleSession(ctx context.Context, conn net.Conn, isServer boo
 			s.mu.Lock()
 			s.inRemote = true
 			s.mu.Unlock()
+			platformSetClientCursorVisible(true)
 			platformInjectMouseAbs(x, y)
 			s.notify()
 
@@ -488,6 +527,7 @@ func (s *Service) handleSession(ctx context.Context, conn net.Conn, isServer boo
 			s.inRemote = false
 			s.mu.Unlock()
 			platformReleaseAllInjected()
+			platformSetClientCursorVisible(false)
 			s.notify()
 
 		case OpMouseAbs:
@@ -587,6 +627,50 @@ func (s *Service) handleSession(ctx context.Context, conn net.Conn, isServer boo
 					s.notify()
 				}
 			}
+
+		case OpClipboardFiles:
+			var lenBuf [4]byte
+			if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
+				return
+			}
+			n := binary.BigEndian.Uint32(lenBuf[:])
+			if n == 0 || n > 1024*1024 {
+				return
+			}
+			raw := make([]byte, n)
+			if _, err := io.ReadFull(br, raw); err != nil {
+				return
+			}
+			var refs []ClipFileRef
+			if json.Unmarshal(raw, &refs) == nil && len(refs) > 0 && s.bridge != nil {
+				go s.receiveRemoteClipboardFiles(refs)
+			}
+
+		case OpHandoff:
+			var lenBuf [4]byte
+			if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
+				return
+			}
+			n := binary.BigEndian.Uint32(lenBuf[:])
+			if n == 0 || n > 1024*1024 {
+				return
+			}
+			raw := make([]byte, n)
+			if _, err := io.ReadFull(br, raw); err != nil {
+				return
+			}
+			var p handoff.Payload
+			if json.Unmarshal(raw, &p) == nil {
+				s.mu.Lock()
+				rHost := s.remoteHost
+				bPort := s.bridgePort
+				s.lastHandoff = describeHandoff(p)
+				s.mu.Unlock()
+				s.notify()
+				go func() {
+					_ = handoff.ExecuteOnClient(p, rHost, bPort, s.store.DownloadsDir())
+				}()
+			}
 		}
 	}
 }
@@ -598,7 +682,15 @@ func (s *Service) sessionAuxLoop(ctx context.Context, isServer bool) {
 	defer pingTick.Stop()
 
 	lastSeq := platformClipboardSeq()
-	if initTxt := platformGetClipboard(); initTxt != "" {
+	stageDir := ""
+	if s.bridge != nil {
+		stageDir = s.bridge.ClipboardStageDir()
+	}
+	if initFiles := platformGetClipboardFiles(stageDir); len(initFiles) > 0 {
+		s.clipMu.Lock()
+		s.lastClipHash = computeFilesClipHash(initFiles)
+		s.clipMu.Unlock()
+	} else if initTxt := platformGetClipboard(); initTxt != "" {
 		s.clipMu.Lock()
 		s.lastClipHash = sha256.Sum256([]byte(initTxt))
 		s.clipMu.Unlock()
@@ -618,6 +710,44 @@ func (s *Service) sessionAuxLoop(ctx context.Context, isServer bool) {
 			seq := platformClipboardSeq()
 			if seq != lastSeq {
 				lastSeq = seq
+				// Check file/screenshot clipboard BEFORE plain text (Finder puts both file URL and filename string!)
+				if files := platformGetClipboardFiles(stageDir); len(files) > 0 {
+					sum := computeFilesClipHash(files)
+					s.clipMu.Lock()
+					same := (sum == s.lastClipHash)
+					if !same {
+						s.lastClipHash = sum
+					}
+					s.clipMu.Unlock()
+					if !same && s.bridge != nil {
+						if isServer {
+							var refs []ClipFileRef
+							for _, fp := range files {
+								st, err := os.Stat(fp)
+								if err != nil || st.IsDir() || st.Size() > 500*1024*1024 {
+									continue
+								}
+								if tok, err := s.bridge.StageLocalFile(fp); err == nil {
+									refs = append(refs, ClipFileRef{
+										Token: tok,
+										Name:  filepath.Base(fp),
+										Size:  st.Size(),
+									})
+								}
+							}
+							if len(refs) > 0 {
+								s.enqueue(func(w *FrameWriter) { _ = w.SendClipboardFiles(refs) })
+							}
+						} else {
+							filesCopy := append([]string(nil), files...)
+							go func() {
+								_ = s.bridge.PushClipboardFilesToServer(filesCopy)
+							}()
+						}
+					}
+					continue
+				}
+
 				txt := platformGetClipboard()
 				if txt != "" && len(txt) <= 4*1024*1024 {
 					sum := sha256.Sum256([]byte(txt))
@@ -649,7 +779,7 @@ func (s *Service) sessionAuxLoop(ctx context.Context, isServer bool) {
 
 // ==================== SERVER HID CAPTURE HANDLERS ====================
 
-func (s *Service) handleLocalMouse(hx, hy, dx, dy float64) {
+func (s *Service) handleLocalMouse(hx, hy, dx, dy float64, isDrag bool) {
 	s.mu.Lock()
 	if !s.connected || s.inRemote || !s.shareEnabled || time.Since(s.leftAt) < 90*time.Millisecond {
 		s.mu.Unlock()
@@ -657,6 +787,7 @@ func (s *Service) handleLocalMouse(hx, hy, dx, dy float64) {
 	}
 	pw, ph := float64(s.peerW), float64(s.peerH)
 	lay := s.screenLayout
+	handoffOn := s.handoffEnabled
 	s.mu.Unlock()
 
 	displays := platformGetDisplays()
@@ -664,6 +795,15 @@ func (s *Service) handleLocalMouse(hx, hy, dx, dy float64) {
 	px, py, crossed := layout.TryCrossHostToPeer(displays, peerRect, hx, hy, dx, dy)
 	if !crossed {
 		return
+	}
+
+	// If user dragged a Mac window/tab across the seam, handoff that window/tab to Windows!
+	if isDrag && handoffOn {
+		if draggedPID := platformConsumeDraggedWindowPID(hx, hy); draggedPID > 0 {
+			go func(pid int) {
+				_ = s.TriggerHandoff(pid)
+			}(draggedPID)
+		}
 	}
 
 	s.mu.Lock()
@@ -769,6 +909,120 @@ func (s *Service) forceExitRemoteCenter() {
 		s.enqueue(func(w *FrameWriter) { _ = w.SendLeave() })
 		s.notify()
 	}
+}
+
+func computeFilesClipHash(paths []string) [32]byte {
+	items := make([]string, 0, len(paths))
+	for _, p := range paths {
+		var sz int64
+		if st, err := os.Stat(p); err == nil {
+			sz = st.Size()
+		}
+		items = append(items, fmt.Sprintf("%s:%d", filepath.Base(p), sz))
+	}
+	sort.Strings(items)
+	return sha256.Sum256([]byte("FILES|" + strings.Join(items, "|")))
+}
+
+func (s *Service) receiveRemoteClipboardFiles(refs []ClipFileRef) {
+	if s.bridge == nil || len(refs) == 0 {
+		return
+	}
+	reqItems := make([]struct {
+		Token string `json:"token"`
+		Name  string `json:"name"`
+	}, 0, len(refs))
+	for _, r := range refs {
+		reqItems = append(reqItems, struct {
+			Token string `json:"token"`
+			Name  string `json:"name"`
+		}{Token: r.Token, Name: r.Name})
+	}
+	saved, err := s.bridge.PullStagedClipboardFiles(reqItems)
+	if err != nil || len(saved) == 0 {
+		return
+	}
+	sum := computeFilesClipHash(saved)
+	s.clipMu.Lock()
+	s.lastClipHash = sum
+	s.clipMu.Unlock()
+	platformSetClipboardFiles(saved)
+}
+
+// AcceptIncomingClipboardFiles is invoked when Client uploads Ctrl+C files to Server.
+func (s *Service) AcceptIncomingClipboardFiles(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	sum := computeFilesClipHash(paths)
+	s.clipMu.Lock()
+	s.lastClipHash = sum
+	s.clipMu.Unlock()
+	platformSetClipboardFiles(paths)
+}
+
+func describeHandoff(p handoff.Payload) string {
+	switch p.Kind {
+	case handoff.KindURL:
+		return "已投放网页 · " + p.AppName
+	case handoff.KindFile:
+		return "已投放文档 · " + p.FileName
+	case handoff.KindApp:
+		return "已投放应用 · " + p.AppName
+	}
+	return ""
+}
+
+// TriggerHandoff captures the target Mac window (or frontmost app when targetPID == 0)
+// and launches the corresponding webpage, document, or desktop app on the connected Client.
+func (s *Service) TriggerHandoff(targetPID int) error {
+	s.mu.Lock()
+	if !s.connected || s.role != "server" {
+		s.mu.Unlock()
+		return fmt.Errorf("客户端未连接")
+	}
+	if time.Since(s.lastHandoffAt) < 450*time.Millisecond {
+		s.mu.Unlock()
+		return nil
+	}
+	s.lastHandoffAt = time.Now()
+	closeSrc := s.handoffCloseSource
+	s.mu.Unlock()
+
+	payload, err := handoff.CaptureActiveWindow(targetPID, closeSrc)
+	if err != nil {
+		return err
+	}
+
+	switch payload.Kind {
+	case handoff.KindURL:
+		if rewritten, port, isLocal := handoff.ExtractLocalhostPort(payload.URL); isLocal && port > 0 {
+			payload.URL = rewritten
+			if s.bridge != nil {
+				// Auto-share the localhost dev port so Client browser loads immediately without connection error
+				s.bridge.SetPortShared(port, true, "auto")
+				time.Sleep(80 * time.Millisecond)
+			}
+		}
+
+	case handoff.KindFile:
+		if payload.LocalPath == "" || s.bridge == nil {
+			return fmt.Errorf("无法读取本地文件")
+		}
+		tok, err := s.bridge.StageLocalFile(payload.LocalPath)
+		if err != nil {
+			return err
+		}
+		payload.FileToken = tok
+	}
+
+	s.mu.Lock()
+	s.lastHandoff = describeHandoff(payload)
+	s.mu.Unlock()
+
+	s.enqueue(func(w *FrameWriter) { _ = w.SendHandoff(payload) })
+	s.notify()
+	return nil
 }
 
 func localIPv4List() []string {

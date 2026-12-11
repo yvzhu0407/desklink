@@ -35,9 +35,11 @@ type Config struct {
 	KVMPort       int          `json:"kvmPort"`       // default 24800
 	BridgePort    int          `json:"bridgePort"`    // default 24801
 	ShareEnabled  bool         `json:"shareEnabled"`  // default true (KVM + Downloads combined)
-	DownloadsSync bool         `json:"downloadsSync"` // default true (follows ShareEnabled)
-	MacKeymap     bool         `json:"macKeymap"`     // map Mac Cmd/Opt/Ctrl -> Win Ctrl/Alt/Win
-	Layout        ScreenLayout `json:"layout"`
+	DownloadsSync      bool         `json:"downloadsSync"`      // default true (follows ShareEnabled)
+	MacKeymap          bool         `json:"macKeymap"`          // map Mac Cmd/Opt/Ctrl -> Win Ctrl/Alt/Win
+	HandoffEnabled     bool         `json:"handoffEnabled"`     // drag window to edge or hotkey to handoff to client
+	HandoffCloseSource bool         `json:"handoffCloseSource"` // close source Mac tab/doc after handoff to free RAM
+	Layout             ScreenLayout `json:"layout"`
 }
 
 type Store struct {
@@ -96,9 +98,11 @@ func defaultConfig() Config {
 		PeerHeight:    1080,
 		KVMPort:       24800,
 		BridgePort:    24801,
-		ShareEnabled:  true,
-		DownloadsSync: true,
-		MacKeymap:     true,
+		ShareEnabled:       true,
+		DownloadsSync:      true,
+		MacKeymap:          true,
+		HandoffEnabled:     true,
+		HandoffCloseSource: true,
 		Layout: ScreenLayout{
 			TargetID: 0,
 			Side:     SideTop,

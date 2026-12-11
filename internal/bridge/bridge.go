@@ -3,9 +3,11 @@ package bridge
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"desklink/internal/config"
 	"desklink/internal/portscan"
 	"desklink/internal/syncer"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -72,6 +74,11 @@ type clientListener struct {
 	conns       map[net.Conn]struct{}
 }
 
+type stagedEntry struct {
+	localPath string
+	createdAt time.Time
+}
+
 type Service struct {
 	mu sync.Mutex
 
@@ -82,20 +89,24 @@ type Service struct {
 	serverName      string
 	remoteHost      string
 	downloadsDir    string
+	clipStageDir    string
 	downloadsShared bool
 	dlTracker       *syncer.DownloadsTracker
 	onChange        func()
+	onIncomingClip  func(paths []string)
 
 	// Server state
-	httpSrv     *http.Server
-	bridgeLn    net.Listener
-	loopCancel  context.CancelFunc
-	scanned     map[int]portscan.Item
-	manualPorts map[int]string
-	sharedSet   map[int]bool
-	srvTunnels  map[int]*atomic.Int64
-	srvConns    map[int]map[net.Conn]struct{}
-	sseClients  map[chan []byte]struct{}
+	httpSrv      *http.Server
+	bridgeLn     net.Listener
+	loopCancel   context.CancelFunc
+	scanned      map[int]portscan.Item
+	manualPorts  map[int]string
+	sharedSet    map[int]bool
+	srvTunnels   map[int]*atomic.Int64
+	srvConns     map[int]map[net.Conn]struct{}
+	sseClients   map[chan []byte]struct{}
+	stagedFiles  map[string]stagedEntry
+	clipBatches  map[string][]string
 
 	// Client state
 	dlSyncCancel      context.CancelFunc
@@ -108,8 +119,13 @@ type Service struct {
 }
 
 func NewService(downloadsDir string, onChange func()) *Service {
+	clipDir := filepath.Join(os.TempDir(), "DeskLinkClipboard")
+	_ = os.MkdirAll(clipDir, 0o755)
+	cleanOldTempDirs(clipDir, 12*time.Hour)
+
 	s := &Service{
 		downloadsDir:     downloadsDir,
+		clipStageDir:     clipDir,
 		downloadsShared:  true,
 		onChange:         onChange,
 		scanned:          make(map[int]portscan.Item),
@@ -118,6 +134,8 @@ func NewService(downloadsDir string, onChange func()) *Service {
 		srvTunnels:       make(map[int]*atomic.Int64),
 		srvConns:         make(map[int]map[net.Conn]struct{}),
 		sseClients:       make(map[chan []byte]struct{}),
+		stagedFiles:      make(map[string]stagedEntry),
+		clipBatches:      make(map[string][]string),
 		remoteShared:     make(map[int]portscan.Item),
 		userDisconnected: make(map[int]bool),
 		clientListeners:  make(map[int]*clientListener),
@@ -126,6 +144,55 @@ func NewService(downloadsDir string, onChange func()) *Service {
 		s.notify()
 	})
 	return s
+}
+
+func (s *Service) SetIncomingClipboardFilesHandler(fn func(paths []string)) {
+	s.mu.Lock()
+	s.onIncomingClip = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) ClipboardStageDir() string {
+	return s.clipStageDir
+}
+
+func cleanOldTempDirs(root string, maxAge time.Duration) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil && info.ModTime().Before(cutoff) {
+			_ = os.RemoveAll(filepath.Join(root, e.Name()))
+		}
+	}
+}
+
+func randomHexToken() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// StageLocalFile registers a local file on Server so Client can pull it via /bridge/staged?token=...
+func (s *Service) StageLocalFile(localPath string) (string, error) {
+	st, err := os.Stat(localPath)
+	if err != nil || st.IsDir() {
+		return "", fmt.Errorf("invalid file")
+	}
+	tok := randomHexToken()
+	now := time.Now()
+
+	s.mu.Lock()
+	for k, v := range s.stagedFiles {
+		if now.Sub(v.createdAt) > 30*time.Minute {
+			delete(s.stagedFiles, k)
+		}
+	}
+	s.stagedFiles[tok] = stagedEntry{localPath: localPath, createdAt: now}
+	s.mu.Unlock()
+	return tok, nil
 }
 
 func (s *Service) notify() {
@@ -260,6 +327,9 @@ func (s *Service) startServer(port int) {
 	mux.HandleFunc("/bridge/downloads/list", s.handleDownloadsList)
 	mux.HandleFunc("/bridge/downloads/file", s.handleDownloadsFile)
 	mux.HandleFunc("/bridge/downloads/upload", s.handleDownloadsUpload)
+	mux.HandleFunc("/bridge/staged", s.handleStagedFile)
+	mux.HandleFunc("/bridge/clipboard/upload", s.handleClipboardUpload)
+	mux.HandleFunc("/bridge/clipboard/commit", s.handleClipboardCommit)
 
 	srv := &http.Server{Handler: mux}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -668,6 +738,183 @@ func (s *Service) handleDownloadsUpload(w http.ResponseWriter, r *http.Request) 
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "savedAs": saved})
+}
+
+func (s *Service) handleStagedFile(w http.ResponseWriter, r *http.Request) {
+	tok := strings.TrimSpace(r.URL.Query().Get("token"))
+	s.mu.Lock()
+	entry, ok := s.stagedFiles[tok]
+	s.mu.Unlock()
+	if !ok || entry.localPath == "" {
+		http.Error(w, "token expired or not found", http.StatusNotFound)
+		return
+	}
+	st, err := os.Stat(entry.localPath)
+	if err != nil || st.IsDir() {
+		http.Error(w, "file unavailable", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(entry.localPath)))
+	http.ServeFile(w, r, entry.localPath)
+}
+
+func (s *Service) handleClipboardUpload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	batch := filepath.Base(strings.TrimSpace(r.URL.Query().Get("batch")))
+	name := filepath.Base(strings.TrimSpace(r.URL.Query().Get("name")))
+	if batch == "" || batch == "." || batch == ".." || name == "" || name == "." || name == ".." {
+		http.Error(w, "invalid batch or name", http.StatusBadRequest)
+		return
+	}
+	batchDir := filepath.Join(s.clipStageDir, batch)
+	if err := os.MkdirAll(batchDir, 0o755); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	dest := filepath.Join(batchDir, name)
+	fp, err := os.Create(dest)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	_, copyErr := io.Copy(fp, r.Body)
+	closeErr := fp.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(dest)
+		http.Error(w, "write failed", http.StatusInternalServerError)
+		return
+	}
+
+	s.mu.Lock()
+	s.clipBatches[batch] = append(s.clipBatches[batch], dest)
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+}
+
+func (s *Service) handleClipboardCommit(w http.ResponseWriter, r *http.Request) {
+	batch := filepath.Base(strings.TrimSpace(r.URL.Query().Get("batch")))
+	s.mu.Lock()
+	paths := s.clipBatches[batch]
+	delete(s.clipBatches, batch)
+	cb := s.onIncomingClip
+	s.mu.Unlock()
+
+	if len(paths) > 0 && cb != nil {
+		go cb(paths)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "count": len(paths)})
+}
+
+// PushClipboardFilesToServer uploads copied Client files to Server and commits them to Server's native clipboard.
+func (s *Service) PushClipboardFilesToServer(localPaths []string) error {
+	s.mu.Lock()
+	host := s.remoteHost
+	port := s.bridgePort
+	s.mu.Unlock()
+	if host == "" || len(localPaths) == 0 {
+		return nil
+	}
+
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	batch := fmt.Sprintf("cb-%d-%s", time.Now().UnixMilli(), randomHexToken()[:8])
+	client := &http.Client{Timeout: 120 * time.Second}
+	uploaded := 0
+
+	for _, p := range localPaths {
+		st, err := os.Stat(p)
+		if err != nil || st.IsDir() || st.Size() > 500*1024*1024 {
+			continue
+		}
+		fp, err := os.Open(p)
+		if err != nil {
+			continue
+		}
+		u := fmt.Sprintf("http://%s/bridge/clipboard/upload?batch=%s&name=%s", addr, url.QueryEscape(batch), url.QueryEscape(filepath.Base(p)))
+		req, err := http.NewRequest(http.MethodPost, u, fp)
+		if err != nil {
+			_ = fp.Close()
+			continue
+		}
+		resp, err := client.Do(req)
+		_ = fp.Close()
+		if err != nil {
+			continue
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			uploaded++
+		}
+	}
+
+	if uploaded > 0 {
+		commitURL := fmt.Sprintf("http://%s/bridge/clipboard/commit?batch=%s", addr, url.QueryEscape(batch))
+		if resp, err := client.Post(commitURL, "application/json", strings.NewReader("{}")); err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+	}
+	return nil
+}
+
+// PullStagedClipboardFiles downloads Server-staged clipboard files onto Client's temp folder for CF_HDROP paste.
+func (s *Service) PullStagedClipboardFiles(items []struct {
+	Token string `json:"token"`
+	Name  string `json:"name"`
+}) ([]string, error) {
+	s.mu.Lock()
+	host := s.remoteHost
+	port := s.bridgePort
+	s.mu.Unlock()
+	if host == "" || len(items) == 0 {
+		return nil, nil
+	}
+
+	cleanOldTempDirs(s.clipStageDir, 12*time.Hour)
+	batchDir := filepath.Join(s.clipStageDir, fmt.Sprintf("cb-%d", time.Now().UnixNano()))
+	if err := os.MkdirAll(batchDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	client := &http.Client{Timeout: 120 * time.Second}
+	var saved []string
+
+	for _, it := range items {
+		name := filepath.Base(it.Name)
+		if name == "" || name == "." || name == ".." || it.Token == "" {
+			continue
+		}
+		u := fmt.Sprintf("http://%s/bridge/staged?token=%s", addr, url.QueryEscape(it.Token))
+		resp, err := client.Get(u)
+		if err != nil {
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			continue
+		}
+		dest := filepath.Join(batchDir, name)
+		fp, err := os.Create(dest)
+		if err != nil {
+			_ = resp.Body.Close()
+			continue
+		}
+		_, copyErr := io.Copy(fp, resp.Body)
+		closeErr := fp.Close()
+		_ = resp.Body.Close()
+		if copyErr == nil && closeErr == nil {
+			saved = append(saved, dest)
+		} else {
+			_ = os.Remove(dest)
+		}
+	}
+	return saved, nil
 }
 
 // ==================== CLIENT MODE ====================
