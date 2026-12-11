@@ -348,6 +348,7 @@ func RunWindow(title, url string, width, height int, onBeforeQuit func()) error 
 			Title:  title,
 			Width:  uint(width),
 			Height: uint(height),
+			IconId: 1,
 			Center: true,
 		},
 	})

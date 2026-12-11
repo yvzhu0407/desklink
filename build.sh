@@ -3,6 +3,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
+echo "==> 0. 生成全平台统一应用图标 (.icns / .ico / .syso)"
+go run ./cmd/genicon
+
 echo "==> 1. 构建单文件前端 UI (pnpm)"
 cd web
 pnpm install --prefer-offline --silent
@@ -17,10 +20,7 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$APP_DIR/Contents/MacOS/DeskLink" ./cmd/desklink
-
-if [ -f "/Applications/Deskflow.app/Contents/Resources/Deskflow.icns" ]; then
-  cp "/Applications/Deskflow.app/Contents/Resources/Deskflow.icns" "$APP_DIR/Contents/Resources/DeskLink.icns"
-fi
+cp "assets/DeskLink.icns" "$APP_DIR/Contents/Resources/DeskLink.icns"
 
 cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>

@@ -56,6 +56,13 @@ static int g_allowClose = 0;
 static void setupDeskLinkWindow(void *winPtr) {
 	@autoreleasepool {
 		[NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+		NSString *icnsPath = [[NSBundle mainBundle] pathForResource:@"DeskLink" ofType:@"icns"];
+		if (icnsPath != nil) {
+			NSImage *appIcon = [[NSImage alloc] initWithContentsOfFile:icnsPath];
+			if (appIcon != nil) {
+				[NSApp setApplicationIconImage:appIcon];
+			}
+		}
 		NSWindow *w = (NSWindow *)winPtr;
 		g_mainWin = w;
 		if (w) {

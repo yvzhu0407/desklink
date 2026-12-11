@@ -1,5 +1,7 @@
 dist/
+assets/
 cmd/desklink/static/index.html
+cmd/desklink/rsrc_windows_amd64.syso
 web/node_modules/
 web/dist/
 .DS_Store

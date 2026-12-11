@@ -758,7 +758,21 @@ onUnmounted(() => {
     <!-- Minimal Clash-Style Sidebar -->
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-name">DeskLink</div>
+        <div class="brand-row">
+          <svg class="brand-logo" viewBox="0 0 64 64" aria-hidden="true">
+            <defs>
+              <linearGradient id="dl-brand-grad" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#0A8CFF" />
+                <stop offset="100%" stop-color="#0068DC" />
+              </linearGradient>
+            </defs>
+            <rect x="3" y="3" width="58" height="58" rx="14.5" fill="url(#dl-brand-grad)" />
+            <rect x="23" y="14" width="28" height="21" rx="2.6" fill="none" stroke="#FFFFFF" stroke-width="3.8" />
+            <rect x="13" y="27" width="28" height="22" rx="2.6" fill="#FFFFFF" />
+            <rect x="17" y="32" width="20" height="13" rx="1.2" fill="#E1F0FF" />
+          </svg>
+          <div class="brand-name">DeskLink</div>
+        </div>
         <div class="brand-status">
           <span
             class="dot"
