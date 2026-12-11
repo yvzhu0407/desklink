@@ -30,8 +30,9 @@ var (
 	procDestroyWindow             = modUser32.NewProc("DestroyWindow")
 	procPostMessageW              = modUser32.NewProc("PostMessageW")
 	procSendMessageW              = modUser32.NewProc("SendMessageW")
-	procFindWindowW               = modUser32.NewProc("FindWindowW")
-	procRegisterWindowMessageW    = modUser32.NewProc("RegisterWindowMessageW")
+	procFindWindowW                = modUser32.NewProc("FindWindowW")
+	procRegisterWindowMessageW     = modUser32.NewProc("RegisterWindowMessageW")
+	procChangeWindowMessageFilterEx = modUser32.NewProc("ChangeWindowMessageFilterEx")
 	procCreatePopupMenu           = modUser32.NewProc("CreatePopupMenu")
 	procAppendMenuW               = modUser32.NewProc("AppendMenuW")
 	procTrackPopupMenu            = modUser32.NewProc("TrackPopupMenu")
@@ -367,6 +368,12 @@ func RunWindow(title, url string, width, height int, onBeforeQuit func()) error 
 	if mainHwnd != 0 {
 		tbName, _ := windows.UTF16PtrFromString("TaskbarCreated")
 		msgTaskbarCreated, _, _ = procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(tbName)))
+		if msgShowExisting != 0 {
+			procChangeWindowMessageFilterEx.Call(mainHwnd, msgShowExisting, 1, 0)
+		}
+		if msgTaskbarCreated != 0 {
+			procChangeWindowMessageFilterEx.Call(mainHwnd, msgTaskbarCreated, 1, 0)
+		}
 
 		pngBytes := renderBrandIconPNG()
 		bigW, _, _ := procGetSystemMetrics.Call(smCxIcon)

@@ -18,6 +18,7 @@ var (
 	procSetProcessDpiAwarenessCtx   = modUser32.NewProc("SetProcessDpiAwarenessContext")
 	procSetProcessDPIAware          = modUser32.NewProc("SetProcessDPIAware")
 	procGetSystemMetrics            = modUser32.NewProc("GetSystemMetrics")
+	procSetCursorPos                = modUser32.NewProc("SetCursorPos")
 	procSendInput                   = modUser32.NewProc("SendInput")
 	procMapVirtualKeyW              = modUser32.NewProc("MapVirtualKeyW")
 	procGetClipboardSequenceNumber  = modUser32.NewProc("GetClipboardSequenceNumber")
@@ -191,6 +192,7 @@ func platformInjectMouseAbs(x, y int32) {
 	} else if cy >= vh {
 		cy = vh - 1
 	}
+	procSetCursorPos.Call(uintptr(int32(b.X)+int32(cx)), uintptr(int32(b.Y)+int32(cy)))
 	absX := int32(((cx * 65536) + 32768) / vw)
 	absY := int32(((cy * 65536) + 32768) / vh)
 	inp := buildMouseInput(absX, absY, 0, mouseEventFMove|mouseEventFAbsolute|mouseEventFVirtualDesk)

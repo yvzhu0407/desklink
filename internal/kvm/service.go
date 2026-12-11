@@ -8,9 +8,14 @@ import (
 	"desklink/internal/layout"
 	"encoding/binary"
 	"io"
+	"math"
 	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -59,9 +64,11 @@ type Service struct {
 	peerH        int
 	latencyMs    int64
 
-	inRemote bool
-	remoteX  float64
-	remoteY  float64
+	inRemote  bool
+	remoteX   float64
+	remoteY   float64
+	enteredAt time.Time
+	leftAt    time.Time
 
 	clipMu       sync.Mutex
 	lastClipHash [32]byte
@@ -239,11 +246,14 @@ func configureTCPSocket(conn net.Conn) {
 }
 
 func (s *Service) startServer(ctx context.Context, port int) {
-	platformStartCapture()
+	initiallyTrusted := platformCheckPermission(false)
+	if initiallyTrusted {
+		platformStartCapture()
+	}
 
-	// Auto-attach event tap as soon as macOS Accessibility permission is granted
+	// Auto-attach event tap (and refresh WindowServer connection if newly authorized) once Accessibility is granted
 	go func() {
-		ticker := time.NewTicker(1500 * time.Millisecond)
+		ticker := time.NewTicker(1200 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
@@ -251,6 +261,16 @@ func (s *Service) startServer(ctx context.Context, port int) {
 				return
 			case <-ticker.C:
 				if !platformIsCaptureActive() && platformCheckPermission(false) {
+					if !initiallyTrusted && runtime.GOOS == "darwin" {
+						if exe, err := os.Executable(); err == nil {
+							appBundle := filepath.Dir(filepath.Dir(filepath.Dir(exe)))
+							if strings.HasSuffix(appBundle, ".app") {
+								_ = exec.Command("/usr/bin/open", "-n", appBundle).Start()
+								time.Sleep(150 * time.Millisecond)
+								os.Exit(0)
+							}
+						}
+					}
 					if platformStartCapture() {
 						s.notify()
 					}
@@ -631,7 +651,7 @@ func (s *Service) sessionAuxLoop(ctx context.Context, isServer bool) {
 
 func (s *Service) handleLocalMouse(hx, hy, dx, dy float64) {
 	s.mu.Lock()
-	if !s.connected || s.inRemote || !s.shareEnabled {
+	if !s.connected || s.inRemote || !s.shareEnabled || time.Since(s.leftAt) < 90*time.Millisecond {
 		s.mu.Unlock()
 		return
 	}
@@ -654,6 +674,7 @@ func (s *Service) handleLocalMouse(hx, hy, dx, dy float64) {
 	s.inRemote = true
 	s.remoteX = px
 	s.remoteY = py
+	s.enteredAt = time.Now()
 	s.mu.Unlock()
 
 	platformEnterRemote()
@@ -672,11 +693,19 @@ func (s *Service) handleRemoteDelta(dx, dy float64) {
 	}
 	pw, ph := float64(s.peerW), float64(s.peerH)
 	lay := s.screenLayout
+	justEntered := time.Since(s.enteredAt) < 90*time.Millisecond
 	peerRect := layout.ComputePeerRect(displays, pw, ph, lay)
 
 	nx, ny, returned := layout.AdvanceOrCrossPeerToHost(displays, peerRect, s.remoteX, s.remoteY, dx, dy)
+	if returned && justEntered {
+		// Prevent residual warp or trackpad jitter right at entry from immediately bouncing back to Host
+		returned = false
+		nx = math.Max(0, math.Min(peerRect.W-1, s.remoteX+dx))
+		ny = math.Max(0, math.Min(peerRect.H-1, s.remoteY+dy))
+	}
 	if returned {
 		s.inRemote = false
+		s.leftAt = time.Now()
 		s.mu.Unlock()
 
 		platformLeaveRemote(nx, ny)

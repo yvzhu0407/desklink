@@ -144,25 +144,25 @@ func TryCrossHostToPeer(displays []Display, peer Rect, hx, hy, dx, dy float64) (
 	// 1) Crossing upward into Peer's bottom edge (peer.Y + peer.H)
 	if dy < 0 && math.Abs(hy-(peer.Y+peer.H)) <= eps && hx >= peer.X && hx <= peer.X+peer.W {
 		if !pointInsideAnyDisplay(displays, hx, peer.Y+peer.H-probeStep) {
-			return clamp(hx-peer.X, 1, peer.W-2), peer.H - 3.0, true
+			return clamp(hx-peer.X, 2, peer.W-3), math.Max(0, peer.H-10.0), true
 		}
 	}
 	// 2) Crossing downward into Peer's top edge (peer.Y)
 	if dy > 0 && math.Abs(hy-peer.Y) <= eps && hx >= peer.X && hx <= peer.X+peer.W {
 		if !pointInsideAnyDisplay(displays, hx, peer.Y+probeStep) {
-			return clamp(hx-peer.X, 1, peer.W-2), 2.0, true
+			return clamp(hx-peer.X, 2, peer.W-3), math.Min(peer.H-1, 10.0), true
 		}
 	}
 	// 3) Crossing leftward into Peer's right edge (peer.X + peer.W)
 	if dx < 0 && math.Abs(hx-(peer.X+peer.W)) <= eps && hy >= peer.Y && hy <= peer.Y+peer.H {
 		if !pointInsideAnyDisplay(displays, peer.X+peer.W-probeStep, hy) {
-			return peer.W - 3.0, clamp(hy-peer.Y, 1, peer.H-2), true
+			return math.Max(0, peer.W-10.0), clamp(hy-peer.Y, 2, peer.H-3), true
 		}
 	}
 	// 4) Crossing rightward into Peer's left edge (peer.X)
 	if dx > 0 && math.Abs(hx-peer.X) <= eps && hy >= peer.Y && hy <= peer.Y+peer.H {
 		if !pointInsideAnyDisplay(displays, peer.X+probeStep, hy) {
-			return 2.0, clamp(hy-peer.Y, 1, peer.H-2), true
+			return math.Min(peer.W-1, 10.0), clamp(hy-peer.Y, 2, peer.H-3), true
 		}
 	}
 	return 0, 0, false
